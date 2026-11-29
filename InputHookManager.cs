@@ -235,7 +235,7 @@ public sealed class InputHookManager : IDisposable
         }
         else
         {
-            if (windowChanged)
+            if (windowChanged || CurrentMode == OperatingMode.DesktopTelex)
             {
                 CurrentMode = OperatingMode.InGameCombat;
                 _chatTrigger = ChatTriggerSource.None;
@@ -306,7 +306,7 @@ public sealed class InputHookManager : IDisposable
             // - Nếu con trỏ chuột đang bị ẨN (đang cầm tâm bắn súng trong Valorant, CS2, Genshin, PUBG...)
             //   hoặc đang trong game FPS chuyên dùng phím Enter (Valorant, CS2),
             //   thì Click Chuột Trái chắc chắn 100% là BẮN SÚNG / ĐÁNH THƯỜNG, TUYỆT ĐỐI KHÔNG bật _armedByMouseClick!
-            if (!IsMouseCursorVisible() || FpsEnterOnlyGames.Contains(_detector.CurrentProcessName))
+            if (!IsMouseCursorVisible() || IsEnterOnlyFpsGame())
             {
                 _armedByMouseClick = false;
             }
@@ -574,6 +574,24 @@ public sealed class InputHookManager : IDisposable
         // Mặc định trong Combat: Cho mọi phím đi thẳng 100% vào Game với độ trễ 0ms!
         _engine.Reset();
         return CallNextHookEx(_kbHookId, nCode, wParam, lParam);
+    }
+
+    private bool IsEnterOnlyFpsGame()
+    {
+        if (FpsEnterOnlyGames.Contains(_detector.CurrentProcessName))
+            return true;
+
+        string cls = _detector.CurrentWindowClassName;
+        if (cls.Equals("UnrealWindow", StringComparison.OrdinalIgnoreCase) ||
+            cls.Equals("SDL_app", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        string title = _detector.CurrentWindowTitle;
+        if (title.Contains("VALORANT", StringComparison.OrdinalIgnoreCase) ||
+            title.Contains("Counter-Strike", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        return false;
     }
 
     private void ExitGameChatToCombat()

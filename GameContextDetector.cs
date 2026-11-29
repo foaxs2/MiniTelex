@@ -75,6 +75,16 @@ public sealed class GameContextDetector
     [DllImport("user32.dll")]
     private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     private const uint MONITOR_DEFAULTTONEAREST = 2;
     private const int GWL_STYLE = -16;
     private const int WS_CAPTION = 0x00C00000;
@@ -180,11 +190,46 @@ public sealed class GameContextDetector
         "marvelrivals-win64-shipping"
     };
 
+    // Danh sách Class Name cửa sổ đặc trưng của các Game Engine (hoạt động 100% kể cả khi Anti-Cheat chặn OpenProcess)
+    private static readonly HashSet<string> KnownGameWindowClasses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "RiotWindowClass",   // Liên Minh Huyền Thoại & Đấu Trường Chân Lý (TFT)
+        "UnrealWindow",      // Valorant, PUBG, Naraka, Wuthering Waves, Black Myth: Wukong, Palworld, Delta Force, Marvel Rivals...
+        "SDL_app",           // Counter-Strike 2 (CS2), Dota 2, Deadlock
+        "UnityWndClass",     // Genshin Impact, Honkai: Star Rail, Zenless Zone Zero & mọi game build từ Unity
+        "grcWindow",         // GTA V, FiveM
+        "TankWindowClass",   // Overwatch 2
+        "Respawn001",        // Apex Legends
+        "GLFW30",            // Minecraft Java
+        "LWJGL"              // Minecraft Java (cũ)
+    };
+
+    private static readonly string[] KnownGameTitleKeywords =
+    {
+        "VALORANT",
+        "League of Legends",
+        "Counter-Strike 2",
+        "Genshin Impact",
+        "Honkai: Star Rail",
+        "Zenless Zone Zero",
+        "Wuthering Waves",
+        "Dota 2",
+        "PUBG",
+        "Overwatch",
+        "Apex Legends",
+        "NARAKA",
+        "ELDEN RING",
+        "Roblox",
+        "Minecraft"
+    };
+
     private readonly AppConfig _config;
     private readonly string _configPath;
+    private uint _currentThreadId;
 
     public string CurrentProcessName { get; private set; } = "unknown";
     public string CurrentWindowTitle { get; private set; } = "";
+    public string CurrentWindowClassName { get; private set; } = "";
     public bool IsCurrentWindowGame { get; private set; }
     public IntPtr CurrentWindowHandle { get; private set; }
 
@@ -228,6 +273,7 @@ public sealed class GameContextDetector
 
     /// <summary>
     /// Kiểm tra cửa sổ đang active hiện tại (phát hiện tức thì khi người dùng Alt + Tab).
+    /// Tối ưu cache theo hwnd để tránh gọi OpenProcess trên mỗi lần bấm phím (tránh Windows timeout gỡ hook).
     /// Trả về true nếu vừa có sự thay đổi cửa sổ hoặc trạng thái Game/Desktop.
     /// </summary>
     public bool RefreshActiveWindow()
@@ -236,79 +282,102 @@ public sealed class GameContextDetector
         if (hwnd == IntPtr.Zero)
             return false;
 
-        bool changed = hwnd != CurrentWindowHandle;
-        CurrentWindowHandle = hwnd;
+        // Nếu vẫn đang ở cùng 1 cửa sổ hwnd:
+        // Chỉ kiểm tra nhanh đối với Unity Editor (chuyển qua lại giữa GameView và Inspector)
+        // hoặc nếu cửa sổ hiện tại chưa phải Desktop App đã biết mà con trỏ chuột vừa ẩn đi (vào 3D gameplay)
+        if (hwnd == CurrentWindowHandle)
+        {
+            if (IsUnityEditorWindow(CurrentProcessName, CurrentWindowClassName))
+            {
+                bool unityInPlay = IsUnityEditorInPlayMode(hwnd, _currentThreadId);
+                if (unityInPlay != IsCurrentWindowGame)
+                {
+                    IsCurrentWindowGame = unityInPlay;
+                    return true;
+                }
+            }
+            return false;
+        }
 
-        uint threadId = GetWindowThreadProcessId(hwnd, out uint pid);
+        CurrentWindowHandle = hwnd;
+        _currentThreadId = GetWindowThreadProcessId(hwnd, out uint pid);
         string procName = GetProcessNameSafe(pid);
         string title = GetWindowTitleSafe(hwnd);
+        string className = GetWindowClassNameSafe(hwnd);
 
-        bool isGame = DetermineIfGame(hwnd, threadId, procName, title);
+        bool isGame = DetermineIfGame(hwnd, _currentThreadId, procName, title, className);
 
-        if (procName != CurrentProcessName || isGame != IsCurrentWindowGame || title != CurrentWindowTitle)
-        {
-            CurrentProcessName = procName;
-            CurrentWindowTitle = title;
-            IsCurrentWindowGame = isGame;
-            return true;
-        }
-
-        return changed;
+        CurrentProcessName = procName;
+        CurrentWindowTitle = title;
+        CurrentWindowClassName = className;
+        IsCurrentWindowGame = isGame;
+        return true;
     }
 
-    private bool DetermineIfGame(IntPtr hwnd, uint threadId, string procName, string title)
+    private static bool IsUnityEditorWindow(string procName, string className) =>
+        string.Equals(procName, "Unity", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(className, "UnityContainerWndClass", StringComparison.OrdinalIgnoreCase);
+
+    private bool DetermineIfGame(IntPtr hwnd, uint threadId, string procName, string title, string className)
     {
-        if (string.IsNullOrWhiteSpace(procName))
-            return false;
-
         // 1. Ưu tiên danh sách người dùng tự cấu hình
-        foreach (string customDesktop in _config.CustomDesktopProcesses)
+        if (!string.IsNullOrWhiteSpace(procName) && procName != "unknown")
         {
-            if (string.Equals(customDesktop, procName, StringComparison.OrdinalIgnoreCase))
-                return false;
+            foreach (string customDesktop in _config.CustomDesktopProcesses)
+            {
+                if (string.Equals(customDesktop, procName, StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+
+            foreach (string customGame in _config.CustomGameProcesses)
+            {
+                if (string.Equals(customGame, procName, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
         }
 
-        foreach (string customGame in _config.CustomGameProcesses)
-        {
-            if (string.Equals(customGame, procName, StringComparison.OrdinalIgnoreCase))
-                return true;
-        }
-
-        // 2. Nhận diện Unity Engine:
-        // - Game build độc lập từ Unity luôn có class cửa sổ là "UnityWndClass" -> Luôn là Game
-        // - Unity Editor ("Unity.exe" / class "UnityContainerWndClass"):
-        //   + Khi bấm Play Mode (GameView được focus, con trỏ chuột bị khóa ẩn, hoặc Maximize On Play) -> Chế độ Game (chặn Telex)
-        //   + Khi ở chế độ Edit (Inspector, Hierarchy, Console, Project...) -> Chế độ Desktop (cho phép gõ Telex bình thường)
-        string className = GetWindowClassNameSafe(hwnd);
-        if (string.Equals(className, "UnityWndClass", StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        if (string.Equals(procName, "Unity", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(className, "UnityContainerWndClass", StringComparison.OrdinalIgnoreCase))
+        // 2. Nhận diện Unity Editor riêng biệt (Play Mode vs Edit Mode)
+        if (IsUnityEditorWindow(procName, className))
         {
             return IsUnityEditorInPlayMode(hwnd, threadId);
         }
 
         // 3. Nếu là ứng dụng Desktop/Trình duyệt/Chat quen thuộc (Chrome, Zalo, Discord...) -> Chắc chắn KHÔNG phải game
-        if (KnownDesktopApps.Contains(procName))
+        if (!string.IsNullOrWhiteSpace(procName) && KnownDesktopApps.Contains(procName))
             return false;
 
-        // 4. Nếu nằm trong danh sách các tựa game đã biết (LMHT, TFT, Valorant, CS2, Genshin...) -> Chắc chắn là Game
-        if (KnownGameProcesses.Contains(procName))
+        // 4. Nhận diện theo Class Name của Game Engine (hoạt động 100% kể cả khi Riot Vanguard / Anti-Cheat chặn đọc tên tiến trình!)
+        if (!string.IsNullOrWhiteSpace(className) && KnownGameWindowClasses.Contains(className))
             return true;
 
-        // Kiểm tra theo từ khóa trong tên tiến trình (ví dụ các game Unreal Engine thường có đuôi -Win64-Shipping)
-        if (procName.EndsWith("-Win64-Shipping", StringComparison.OrdinalIgnoreCase) ||
-            procName.Contains("genshin", StringComparison.OrdinalIgnoreCase) ||
-            procName.Contains("valorant", StringComparison.OrdinalIgnoreCase) ||
-            procName.Contains("league of legends", StringComparison.OrdinalIgnoreCase))
+        // 5. Nhận diện theo tên tiến trình đã biết (LMHT, TFT, Valorant, CS2, Genshin...)
+        if (!string.IsNullOrWhiteSpace(procName) && procName != "unknown")
         {
-            return true;
+            if (KnownGameProcesses.Contains(procName))
+                return true;
+
+            if (procName.EndsWith("-Win64-Shipping", StringComparison.OrdinalIgnoreCase) ||
+                procName.Contains("genshin", StringComparison.OrdinalIgnoreCase) ||
+                procName.Contains("valorant", StringComparison.OrdinalIgnoreCase) ||
+                procName.Contains("league of legends", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
         }
 
-        // 5. Tự động phát hiện mọi tựa game khác ("Gần như game nào cũng chơi"):
-        // Nếu cửa sổ đang ở chế độ Fullscreen hoặc Borderless Fullscreen (chiếm toàn bộ màn hình và không có thanh tiêu đề chuẩn của Windows)
-        if (IsWindowFullscreenOrBorderless(hwnd))
+        // 6. Nhận diện dự phòng theo tiêu đề cửa sổ (khi tiến trình bị anti-cheat ẩn thành "unknown")
+        if (!string.IsNullOrWhiteSpace(title))
+        {
+            foreach (string kw in KnownGameTitleKeywords)
+            {
+                if (title.Contains(kw, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+
+        // 7. Tự động phát hiện mọi tựa game khác:
+        // Cửa sổ Fullscreen/Borderless Fullscreen HOẶC con trỏ chuột đang bị ẩn (game 3D)
+        if (IsWindowFullscreenOrBorderless(hwnd) || !IsMouseCursorVisible())
             return true;
 
         return false;
@@ -414,15 +483,34 @@ public sealed class GameContextDetector
     {
         if (pid == 0)
             return "unknown";
+
+        // Dùng Win32 OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) + QueryFullProcessImageName:
+        // Nhanh hơn Process.GetProcessById() hàng trăm lần và đọc được cả tiến trình chạy quyền Admin!
+        IntPtr hProc = IntPtr.Zero;
         try
         {
-            using var proc = Process.GetProcessById((int)pid);
-            return proc.ProcessName;
+            hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (hProc != IntPtr.Zero)
+            {
+                var sb = new StringBuilder(512);
+                int size = sb.Capacity;
+                if (QueryFullProcessImageName(hProc, 0, sb, ref size) && size > 0)
+                {
+                    return Path.GetFileNameWithoutExtension(sb.ToString());
+                }
+            }
         }
         catch
         {
-            return "unknown";
+            // Fallback below
         }
+        finally
+        {
+            if (hProc != IntPtr.Zero)
+                CloseHandle(hProc);
+        }
+
+        return "unknown";
     }
 
     private static string GetWindowTitleSafe(IntPtr hwnd)

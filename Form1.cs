@@ -56,14 +56,26 @@ public partial class Form1 : Form
 
         _hookManager.Start();
 
+        int imeCheckCounter = 0;
         _pollTimer = new System.Windows.Forms.Timer { Interval = 250 };
         _pollTimer.Tick += (_, _) =>
         {
-            if (GameContextDetector.IsConflictingImeRunning(out _))
-            {
-                GameContextDetector.CloseConflictingImes();
-            }
             _hookManager.SyncWindowContext();
+
+            // Chỉ kiểm tra Unikey/EVKey chạy ngầm mỗi 15 giây trên luồng phụ (background thread)
+            // để tuyệt đối không làm đứng luồng Hook bàn phím/chuột của Windows!
+            imeCheckCounter++;
+            if (imeCheckCounter >= 60)
+            {
+                imeCheckCounter = 0;
+                System.Threading.Tasks.Task.Run(() =>
+                {
+                    if (GameContextDetector.IsConflictingImeRunning(out _))
+                    {
+                        GameContextDetector.CloseConflictingImes();
+                    }
+                });
+            }
         };
         _pollTimer.Start();
 

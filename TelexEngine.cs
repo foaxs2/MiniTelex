@@ -452,6 +452,17 @@ public sealed class TelexEngine
         if (IsValidVietnameseSyllableProgress())
             return false;
 
+        // Giữ nguyên các từ viết tắt Tiếng Việt bắt đầu bằng 'đ' (vd: "ddc" -> "đc", "ddk" -> "đk", "ddt" -> "đt", "ddg" -> "đg", "ddr" -> "đr", "ddm" -> "đm")
+        // Vì trong Tiếng Anh không có từ nào bắt đầu bằng "dd"
+        if (_buffer.Count >= 2 && char.ToLowerInvariant(_buffer[0].CurrentChar) == 'đ' &&
+            _rawWord.Length >= 2 &&
+            char.ToLowerInvariant(_rawWord[0]) == 'd' &&
+            char.ToLowerInvariant(_rawWord[1]) == 'd')
+        {
+            _disabledForCurrentWord = true;
+            return false;
+        }
+
         // Từ hiện tại KHÔNG phải âm tiết Tiếng Việt hợp lệ -> Đánh dấu là từ Tiếng Anh!
         _disabledForCurrentWord = true;
 

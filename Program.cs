@@ -78,6 +78,15 @@ static class Program
 
         var tests = new (string input, bool standaloneW, string expected)[]
         {
+            // Kiểm tra từ viết tắt bắt đầu bằng 'đ' ("ddc" -> "đc", "DDc" -> "Đc", "ddk" -> "đk"...)
+            ("ddc", true, "đc"),
+            ("DDc", true, "Đc"),
+            ("ddk", true, "đk"),
+            ("ddt", true, "đt"),
+            ("ddr", true, "đr"),
+            ("ddg", true, "đg"),
+            ("ddd", true, "dd"),
+
             // Kiểm tra chữ 'ô' trong "tôi", "không", "tuổi", "buổi", "cuối", "muỗi", "chuỗi", "nuôi", "suối"
             ("tooi", true, "tôi"),
             ("khoong", true, "không"),
